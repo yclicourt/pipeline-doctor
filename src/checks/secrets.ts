@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
+import { listGitFiles } from "../git.js";
 import type { Finding, Severity } from "../types.js";
 
 /**
@@ -65,15 +66,23 @@ const LOCKFILE_NAMES = new Set([
   "flake.lock",
 ]);
 
-const GITHUB_TOKEN_RE = /\b(?:ghp_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b/g;
+const GITHUB_TOKEN_RE =
+  /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b/g;
+const GITLAB_TOKEN_RE = /\bglpat-[A-Za-z0-9_-]{20,}\b/g;
+const NPM_TOKEN_RE = /\bnpm_[A-Za-z0-9]{36}\b/g;
+const PYPI_TOKEN_RE = /\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}\b/g;
 const AWS_KEY_RE = /\bAKIA[0-9A-Z]{16}\b/g;
+const AWS_SECRET_KEY_RE =
+  /\baws_?secret_?access_?key\b["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})["']?/gi;
 const PRIVATE_KEY_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----/g;
+const JWT_RE =
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
 const CONNECTION_URL_RE =
   /\b(postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|mssql):\/\/([^:\s/]+):([^@\s/]+)@([^\s/]+)/g;
 
 /** Known vendor prefixes for `secrets/generic-token`. */
 const VENDOR_TOKEN_RE =
-  /\b(?:sk-(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})\b/g;
+  /\b(?:sk-(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})\b/g;
 
 /** `api_key = "…"`, `access_token: '…'` — key names a secret, value is long. */
 const ASSIGNMENT_RE =
@@ -136,6 +145,75 @@ function checkGithubToken(
   }
 }
 
+function checkGitlabToken(
+  findings: Finding[],
+  claimed: ClaimedRange[],
+  content: string,
+  filename: string,
+): void {
+  for (const match of content.matchAll(GITLAB_TOKEN_RE)) {
+    const value = match[0];
+    claimed.push({
+      start: match.index,
+      end: match.index + value.length,
+    });
+    findings.push({
+      rule: "secrets/gitlab-token",
+      severity: "error",
+      file: filename,
+      line: lineOf(content, match.index),
+      detail: `possible GitLab personal access token (${maskSecret(value)}) — a token committed here stays in history forever`,
+      fix: "revoke the token in GitLab, remove it from the code, and load it from an environment variable or CI variable",
+    });
+  }
+}
+
+function checkNpmToken(
+  findings: Finding[],
+  claimed: ClaimedRange[],
+  content: string,
+  filename: string,
+): void {
+  for (const match of content.matchAll(NPM_TOKEN_RE)) {
+    const value = match[0];
+    claimed.push({
+      start: match.index,
+      end: match.index + value.length,
+    });
+    findings.push({
+      rule: "secrets/npm-token",
+      severity: "error",
+      file: filename,
+      line: lineOf(content, match.index),
+      detail: `possible npm access token (${maskSecret(value)}) — it can publish packages as you`,
+      fix: "revoke the token on npmjs.com, remove it from the code, and load it from an environment variable or secret store",
+    });
+  }
+}
+
+function checkPypiToken(
+  findings: Finding[],
+  claimed: ClaimedRange[],
+  content: string,
+  filename: string,
+): void {
+  for (const match of content.matchAll(PYPI_TOKEN_RE)) {
+    const value = match[0];
+    claimed.push({
+      start: match.index,
+      end: match.index + value.length,
+    });
+    findings.push({
+      rule: "secrets/pypi-token",
+      severity: "error",
+      file: filename,
+      line: lineOf(content, match.index),
+      detail: `possible PyPI API token (${maskSecret(value)}) — it can publish packages to PyPI`,
+      fix: "revoke the token on pypi.org, remove it from the code, and load it from an environment variable or secret store",
+    });
+  }
+}
+
 function checkAwsKey(
   findings: Finding[],
   claimed: ClaimedRange[],
@@ -155,6 +233,31 @@ function checkAwsKey(
       line: lineOf(content, match.index),
       detail: `possible AWS access key (${maskSecret(value)}) — rotate it, remove it from history`,
       fix: "deactivate the key in the AWS console, remove it from the code, and load it from an environment variable or secret store",
+    });
+  }
+}
+
+function checkAwsSecretKey(
+  findings: Finding[],
+  claimed: ClaimedRange[],
+  content: string,
+  filename: string,
+): void {
+  for (const match of content.matchAll(AWS_SECRET_KEY_RE)) {
+    const value = match[1];
+    if (value === undefined || isPlaceholderValue(value)) continue;
+    const valueStart = match.index + match[0].lastIndexOf(value);
+    if (overlapsClaimed(claimed, valueStart, valueStart + value.length)) {
+      continue;
+    }
+    claimed.push({ start: valueStart, end: valueStart + value.length });
+    findings.push({
+      rule: "secrets/aws-secret-key",
+      severity: "error",
+      file: filename,
+      line: lineOf(content, valueStart),
+      detail: `possible AWS secret access key (${maskSecret(value)}) — an access key id alone is useless, this is the half that signs requests`,
+      fix: "deactivate the key in the AWS console, remove it from the code and history, and load it from an environment variable or secret store",
     });
   }
 }
@@ -205,6 +308,29 @@ function checkConnectionStringPassword(
       line: lineOf(content, match.index),
       detail: `hardcoded password in ${scheme} connection URL (${scheme}://${user}:${maskSecret(password)}@${host})`,
       fix: "remove the password from the URL and load it from an environment variable or secret store",
+    });
+  }
+}
+
+function checkJwt(
+  findings: Finding[],
+  claimed: ClaimedRange[],
+  content: string,
+  filename: string,
+): void {
+  for (const match of content.matchAll(JWT_RE)) {
+    const value = match[0];
+    if (overlapsClaimed(claimed, match.index, match.index + value.length)) {
+      continue;
+    }
+    claimed.push({ start: match.index, end: match.index + value.length });
+    findings.push({
+      rule: "secrets/jwt",
+      severity: "warning",
+      file: filename,
+      line: lineOf(content, match.index),
+      detail: `a JWT is committed here (${maskSecret(value)}) — a long-lived token is a credential`,
+      fix: "remove the token, rotate it if it is still valid, and load it at runtime from an environment variable or secret store",
     });
   }
 }
@@ -269,9 +395,14 @@ export function checkSecrets(content: string, filename: string): Finding[] {
   const claimed: ClaimedRange[] = [];
 
   checkGithubToken(findings, claimed, content, filename);
+  checkGitlabToken(findings, claimed, content, filename);
+  checkNpmToken(findings, claimed, content, filename);
+  checkPypiToken(findings, claimed, content, filename);
   checkAwsKey(findings, claimed, content, filename);
+  checkAwsSecretKey(findings, claimed, content, filename);
   checkPrivateKey(findings, claimed, content, filename);
   checkConnectionStringPassword(findings, claimed, content, filename);
+  checkJwt(findings, claimed, content, filename);
   checkGenericToken(findings, claimed, content, filename);
 
   return findings;
@@ -375,14 +506,37 @@ function toPosix(path: string): string {
   return path.split(sep).join("/");
 }
 
+/** True for a path inside an always-skipped directory or a lockfile. */
+function isSkippedRepoPath(relPath: string): boolean {
+  const segments = relPath.split("/");
+  for (const segment of segments.slice(0, -1)) {
+    if (ALWAYS_SKIP_DIRS.has(segment)) return true;
+  }
+  const base = segments[segments.length - 1] ?? "";
+  return LOCKFILE_NAMES.has(base);
+}
+
 /**
  * Lists the files the secrets check scans, as absolute paths, in
- * deterministic order. Respects the repo-root `.gitignore` (only the
- * root one in v1 — nested .gitignore files are not read), skips the
- * always-excluded tool directories and lockfiles. The caller reads the
- * files and applies the binary/size gates in `checkSecrets`.
+ * deterministic order.
+ *
+ * In a git repository the list comes from git itself: tracked files
+ * (even when a .gitignore pattern also matches them, which is how a
+ * committed .env used to slip through) plus untracked files that are
+ * not ignored. Outside git it falls back to a directory walk that
+ * respects the repo-root .gitignore. In both cases the always-excluded
+ * tool directories and lockfiles are skipped. The caller reads the
+ * files and applies the binary/size gates in `readTextFile`.
  */
 export function collectSecretFiles(targetDir: string): string[] {
+  const gitFiles = listGitFiles(targetDir);
+  if (gitFiles !== null) {
+    return gitFiles
+      .filter((rel) => !isSkippedRepoPath(rel))
+      .map((rel) => join(targetDir, ...rel.split("/")))
+      .sort();
+  }
+
   const ignorePath = join(targetDir, ".gitignore");
   let rules: IgnoreRule[] = [];
   if (existsSync(ignorePath)) {

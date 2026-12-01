@@ -1,0 +1,8 @@
+- id: pipeline-doctor
+  name: pipeline-doctor
+  description: Audit the CI pipeline before it costs you the repo.
+  entry: pipeline-doctor
+  language: node
+  pass_filenames: false
+  require_serial: true
+  args: [--no-summary]

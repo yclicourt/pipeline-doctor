@@ -167,7 +167,8 @@ function options(
   return {
     repoOnly: false,
     budgets: { frontendMb: 75, backendMb: 250, genericMb: 300 },
-    probe: structuredClone(DEFAULT_PROBE),
+    probe: { ...structuredClone(DEFAULT_PROBE), enabled: true },
+    allowWrites: true,
     env: emptyEnv,
     fetchFn: routeFetch([]),
     tlsCheck: async () => ({
@@ -822,6 +823,7 @@ describe("checkDeploy", () => {
     it("sends the login token on every step when a login is configured", async () => {
       const dir = writeRepo(TASKS_APP);
       const probe = structuredClone(DEFAULT_PROBE);
+      probe.enabled = true;
       probe.login = {
         path: "/api/auth/login/",
         usernameField: "username",
@@ -880,6 +882,7 @@ describe("checkDeploy", () => {
     it("skips when a login is configured but no app credentials are set", async () => {
       const dir = writeRepo(TASKS_APP);
       const probe = structuredClone(DEFAULT_PROBE);
+      probe.enabled = true;
       probe.login = {
         path: "/api/auth/login/",
         usernameField: "username",
@@ -904,6 +907,64 @@ describe("checkDeploy", () => {
       const skipped = result.skipped.map((s) => s.rule);
       expect(skipped).toContain("deploy/end-to-end-probe");
       expect(result.findings).toEqual([]);
+    });
+
+    it("skips the probe when the config enables it but --allow-writes is absent", async () => {
+      const dir = writeRepo(TASKS_APP);
+      const probe = structuredClone(DEFAULT_PROBE);
+      probe.enabled = true;
+      const calls: string[] = [];
+      const fetchFn = routeFetch([
+        [
+          "app.example.com",
+          (url, init) => {
+            calls.push(`${init?.method ?? "GET"} ${url}`);
+            return url === "https://app.example.com"
+              ? new Response("ok", { status: 200 })
+              : new Response("not found", { status: 404 });
+          },
+        ],
+      ]);
+      const result = await checkDeploy(
+        dir,
+        options({ env: appEnv, fetchFn, probe, allowWrites: false }),
+      );
+      const skip = result.skipped.find(
+        (s) => s.rule === "deploy/end-to-end-probe",
+      );
+      expect(skip?.reason).toContain("--allow-writes");
+      // Only DEP-05's health check hit the app; the probe wrote nothing.
+      expect(calls).toEqual(["GET https://app.example.com"]);
+    });
+
+    it("skips the probe when --allow-writes is set but the config leaves it disabled", async () => {
+      const dir = writeRepo(TASKS_APP);
+      const calls: string[] = [];
+      const fetchFn = routeFetch([
+        [
+          "app.example.com",
+          (url, init) => {
+            calls.push(`${init?.method ?? "GET"} ${url}`);
+            return url === "https://app.example.com"
+              ? new Response("ok", { status: 200 })
+              : new Response("not found", { status: 404 });
+          },
+        ],
+      ]);
+      const result = await checkDeploy(
+        dir,
+        options({
+          env: appEnv,
+          fetchFn,
+          probe: structuredClone(DEFAULT_PROBE),
+          allowWrites: true,
+        }),
+      );
+      const skip = result.skipped.find(
+        (s) => s.rule === "deploy/end-to-end-probe",
+      );
+      expect(skip?.reason).toContain("opt-in");
+      expect(calls).toEqual(["GET https://app.example.com"]);
     });
   });
 });

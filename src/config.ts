@@ -1,14 +1,24 @@
-import { readFileSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { parse } from "yaml";
+import { readTextFile } from "./files.js";
 import type { CheckFamily } from "./types.js";
 
 export const CONFIG_FILENAME = "pipeline-doctor.yml";
+
+/** Aliases are a YAML bomb in disguise — refuse documents that chain them. */
+const MAX_ALIAS_COUNT = 100;
 
 export interface IgnoreEntry {
   rule: string;
   path: string;
   reason: string;
+  /**
+   * Optional advisory id (`GHSA-…` / `CVE-…`). When present, the entry
+   * only silences findings whose `vulnId` matches, so one advisory can
+   * be waived without blinding every dependency in the lockfile.
+   */
+  id?: string;
 }
 
 export interface DeployBudgets {
@@ -24,6 +34,11 @@ export interface DeployBudgets {
  * The end-to-end probe (DEP-12). Paths are relative to
  * PIPELINE_DOCTOR_APP_URL; "{id}" in read/delete is replaced with
  * the id the create step returned.
+ *
+ * The probe WRITES application data, so it is opt-in: `enabled` is
+ * false by default. A repo config cannot make the tool write to a
+ * production API just by being audited — a human has to turn it on
+ * (or the CI job passes `--allow-writes`).
  *
  * The DEFAULTS describe a plain DRF-style CRUD API with no login
  * (the tasks-app reference pipeline): POST /tasks/ with a title,
@@ -53,6 +68,8 @@ export interface ProbeStepConfig {
 }
 
 export interface ProbeConfig {
+  /** False by default: the probe is the only check that writes data. */
+  enabled: boolean;
   login?: ProbeLoginConfig;
   create: ProbeCreateConfig;
   read: ProbeStepConfig;
@@ -60,6 +77,7 @@ export interface ProbeConfig {
 }
 
 export const DEFAULT_PROBE: ProbeConfig = {
+  enabled: false,
   create: {
     path: "/tasks/",
     body: {
@@ -90,6 +108,13 @@ export interface PipelineDoctorConfig {
   ignore: IgnoreEntry[];
   checks: Record<CheckFamily, boolean>;
   deploy: DeployConfig;
+}
+
+export interface LoadConfigOptions {
+  /** Explicit config path (`--config`); replaces the repo-root file. */
+  configPath?: string;
+  /** Ignore any config file (`--no-config`). */
+  noConfig?: boolean;
 }
 
 export const DEFAULT_DEPLOY_BUDGETS: DeployBudgets = {
@@ -131,19 +156,51 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * Loads pipeline-doctor.yml from `dir` when it exists.
  * No file = defaults. Anything malformed throws ConfigError (exit 2).
  * Per the spec, every `ignore` entry MUST carry a `reason`.
+ *
+ * A config file inside the audited repo is untrusted input: it is
+ * read through the bounded reader, alias expansion is capped, and a
+ * family it disables is reported as skipped by the runner (never
+ * silently ignored). `--no-config` is the way to audit a repo with a
+ * hostile config.
  */
-export function loadConfig(dir: string): PipelineDoctorConfig {
-  const path = join(dir, CONFIG_FILENAME);
-  if (!existsSync(path)) {
+export function loadConfig(
+  dir: string,
+  options: LoadConfigOptions = {},
+): PipelineDoctorConfig {
+  if (options.noConfig === true) {
     return structuredClone(DEFAULT_CONFIG);
+  }
+  const path =
+    options.configPath !== undefined
+      ? resolve(options.configPath)
+      : resolve(dir, CONFIG_FILENAME);
+  const displayName =
+    options.configPath !== undefined ? options.configPath : CONFIG_FILENAME;
+
+  if (!existsSync(path)) {
+    if (options.configPath !== undefined) {
+      throw new ConfigError(`config file not found: ${options.configPath}`);
+    }
+    return structuredClone(DEFAULT_CONFIG);
+  }
+
+  const read = readTextFile(path);
+  if (!read.ok) {
+    throw new ConfigError(
+      `cannot read ${displayName}: ${
+        read.reason === "unreadable"
+          ? (read.error ?? "unknown error")
+          : read.reason
+      }`,
+    );
   }
 
   let raw: unknown;
   try {
-    raw = parse(readFileSync(path, "utf8"));
+    raw = parse(read.text, { maxAliasCount: MAX_ALIAS_COUNT });
   } catch (error) {
     throw new ConfigError(
-      `invalid YAML in ${CONFIG_FILENAME}: ${error instanceof Error ? error.message : String(error)}`,
+      `invalid YAML in ${displayName}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 
@@ -153,7 +210,7 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
   }
   if (!isRecord(raw)) {
     throw new ConfigError(
-      `${CONFIG_FILENAME} must contain a YAML mapping at the top level`,
+      `${displayName} must contain a YAML mapping at the top level`,
     );
   }
 
@@ -162,7 +219,7 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
   if (raw.failOn !== undefined) {
     if (raw.failOn !== "error" && raw.failOn !== "warning") {
       throw new ConfigError(
-        `${CONFIG_FILENAME}: failOn must be "error" or "warning", got ${JSON.stringify(raw.failOn)}`,
+        `${displayName}: failOn must be "error" or "warning", got ${JSON.stringify(raw.failOn)}`,
       );
     }
     config.failOn = raw.failOn;
@@ -170,40 +227,50 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
 
   if (raw.ignore !== undefined) {
     if (!Array.isArray(raw.ignore)) {
-      throw new ConfigError(`${CONFIG_FILENAME}: ignore must be a list`);
+      throw new ConfigError(`${displayName}: ignore must be a list`);
     }
     config.ignore = raw.ignore.map((entry, index) => {
       if (!isRecord(entry)) {
         throw new ConfigError(
-          `${CONFIG_FILENAME}: ignore[${index}] must be a mapping with rule, path and reason`,
+          `${displayName}: ignore[${index}] must be a mapping with rule, path and reason`,
         );
       }
       if (typeof entry.rule !== "string" || entry.rule.length === 0) {
         throw new ConfigError(
-          `${CONFIG_FILENAME}: ignore[${index}] is missing a non-empty "rule"`,
+          `${displayName}: ignore[${index}] is missing a non-empty "rule"`,
         );
       }
       if (typeof entry.path !== "string" || entry.path.length === 0) {
         throw new ConfigError(
-          `${CONFIG_FILENAME}: ignore[${index}] is missing a non-empty "path"`,
+          `${displayName}: ignore[${index}] is missing a non-empty "path"`,
         );
       }
       if (typeof entry.reason !== "string" || entry.reason.length === 0) {
         throw new ConfigError(
-          `${CONFIG_FILENAME}: ignore[${index}] for rule "${entry.rule}" is missing a "reason" — a silence without justification is a hole nobody reviews`,
+          `${displayName}: ignore[${index}] for rule "${entry.rule}" is missing a "reason" — a silence without justification is a hole nobody reviews`,
         );
       }
-      return {
+      if (
+        entry.id !== undefined &&
+        (typeof entry.id !== "string" || entry.id.length === 0)
+      ) {
+        throw new ConfigError(
+          `${displayName}: ignore[${index}].id must be a non-empty string when present`,
+        );
+      }
+      const parsed: IgnoreEntry = {
         rule: entry.rule,
         path: entry.path,
         reason: entry.reason,
       };
+      if (typeof entry.id === "string") parsed.id = entry.id;
+      return parsed;
     });
   }
 
   if (raw.checks !== undefined) {
     if (!isRecord(raw.checks)) {
-      throw new ConfigError(`${CONFIG_FILENAME}: checks must be a mapping`);
+      throw new ConfigError(`${displayName}: checks must be a mapping`);
     }
     for (const [family, value] of Object.entries(raw.checks)) {
       if (
@@ -212,12 +279,12 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
         )
       ) {
         throw new ConfigError(
-          `${CONFIG_FILENAME}: unknown check family "${family}" (expected workflow, secrets, deps, hygiene, ci, deploy)`,
+          `${displayName}: unknown check family "${family}" (expected workflow, secrets, deps, hygiene, ci, deploy)`,
         );
       }
       if (typeof value !== "boolean") {
         throw new ConfigError(
-          `${CONFIG_FILENAME}: checks.${family} must be true or false`,
+          `${displayName}: checks.${family} must be true or false`,
         );
       }
       config.checks[family as CheckFamily] = value;
@@ -226,12 +293,12 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
 
   if (raw.deploy !== undefined) {
     if (!isRecord(raw.deploy)) {
-      throw new ConfigError(`${CONFIG_FILENAME}: deploy must be a mapping`);
+      throw new ConfigError(`${displayName}: deploy must be a mapping`);
     }
     if (raw.deploy.repoOnly !== undefined) {
       if (typeof raw.deploy.repoOnly !== "boolean") {
         throw new ConfigError(
-          `${CONFIG_FILENAME}: deploy.repoOnly must be true or false`,
+          `${displayName}: deploy.repoOnly must be true or false`,
         );
       }
       config.deploy.repoOnly = raw.deploy.repoOnly;
@@ -239,18 +306,18 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
     if (raw.deploy.budgets !== undefined) {
       if (!isRecord(raw.deploy.budgets)) {
         throw new ConfigError(
-          `${CONFIG_FILENAME}: deploy.budgets must be a mapping`,
+          `${displayName}: deploy.budgets must be a mapping`,
         );
       }
       for (const [key, value] of Object.entries(raw.deploy.budgets)) {
         if (!["frontendMb", "backendMb", "genericMb"].includes(key)) {
           throw new ConfigError(
-            `${CONFIG_FILENAME}: unknown deploy budget "${key}" (expected frontendMb, backendMb, genericMb)`,
+            `${displayName}: unknown deploy budget "${key}" (expected frontendMb, backendMb, genericMb)`,
           );
         }
         if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
           throw new ConfigError(
-            `${CONFIG_FILENAME}: deploy.budgets.${key} must be a positive number (MB)`,
+            `${displayName}: deploy.budgets.${key} must be a positive number (MB)`,
           );
         }
         config.deploy.budgets[key as keyof DeployBudgets] = value;
@@ -259,21 +326,31 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
     if (raw.deploy.probe !== undefined) {
       if (!isRecord(raw.deploy.probe)) {
         throw new ConfigError(
-          `${CONFIG_FILENAME}: deploy.probe must be a mapping`,
+          `${displayName}: deploy.probe must be a mapping`,
         );
       }
       for (const key of Object.keys(raw.deploy.probe)) {
-        if (!["login", "create", "read", "delete"].includes(key)) {
+        if (
+          !["enabled", "login", "create", "read", "delete"].includes(key)
+        ) {
           throw new ConfigError(
-            `${CONFIG_FILENAME}: unknown deploy probe step "${key}" (expected login, create, read, delete)`,
+            `${displayName}: unknown deploy probe key "${key}" (expected enabled, login, create, read, delete)`,
           );
         }
       }
       const probe = raw.deploy.probe;
+      if (probe.enabled !== undefined) {
+        if (typeof probe.enabled !== "boolean") {
+          throw new ConfigError(
+            `${displayName}: deploy.probe.enabled must be true or false`,
+          );
+        }
+        config.deploy.probe.enabled = probe.enabled;
+      }
       if (probe.login !== undefined) {
         if (!isRecord(probe.login)) {
           throw new ConfigError(
-            `${CONFIG_FILENAME}: deploy.probe.login must be a mapping`,
+            `${displayName}: deploy.probe.login must be a mapping`,
           );
         }
         for (const field of [
@@ -287,7 +364,7 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
             (probe.login[field] as string).length === 0
           ) {
             throw new ConfigError(
-              `${CONFIG_FILENAME}: deploy.probe.login.${field} must be a non-empty string`,
+              `${displayName}: deploy.probe.login.${field} must be a non-empty string`,
             );
           }
         }
@@ -296,7 +373,7 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
           typeof probe.login.tokenScheme !== "string"
         ) {
           throw new ConfigError(
-            `${CONFIG_FILENAME}: deploy.probe.login.tokenScheme must be a string`,
+            `${displayName}: deploy.probe.login.tokenScheme must be a string`,
           );
         }
         config.deploy.probe.login = {
@@ -310,7 +387,7 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
       if (probe.create !== undefined) {
         if (!isRecord(probe.create)) {
           throw new ConfigError(
-            `${CONFIG_FILENAME}: deploy.probe.create must be a mapping`,
+            `${displayName}: deploy.probe.create must be a mapping`,
           );
         }
         if (
@@ -318,7 +395,7 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
           typeof probe.create.path !== "string"
         ) {
           throw new ConfigError(
-            `${CONFIG_FILENAME}: deploy.probe.create.path must be a string`,
+            `${displayName}: deploy.probe.create.path must be a string`,
           );
         }
         if (
@@ -326,7 +403,7 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
           !isRecord(probe.create.body)
         ) {
           throw new ConfigError(
-            `${CONFIG_FILENAME}: deploy.probe.create.body must be a mapping`,
+            `${displayName}: deploy.probe.create.body must be a mapping`,
           );
         }
         if (
@@ -334,7 +411,7 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
           typeof probe.create.idField !== "string"
         ) {
           throw new ConfigError(
-            `${CONFIG_FILENAME}: deploy.probe.create.idField must be a string`,
+            `${displayName}: deploy.probe.create.idField must be a string`,
           );
         }
         config.deploy.probe.create = {
@@ -348,7 +425,7 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
         if (probe[step] !== undefined) {
           if (!isRecord(probe[step])) {
             throw new ConfigError(
-              `${CONFIG_FILENAME}: deploy.probe.${step} must be a mapping`,
+              `${displayName}: deploy.probe.${step} must be a mapping`,
             );
           }
           if (
@@ -356,7 +433,7 @@ export function loadConfig(dir: string): PipelineDoctorConfig {
             typeof probe[step].path !== "string"
           ) {
             throw new ConfigError(
-              `${CONFIG_FILENAME}: deploy.probe.${step}.path must be a string`,
+              `${displayName}: deploy.probe.${step}.path must be a string`,
             );
           }
           config.deploy.probe[step] = {
@@ -378,11 +455,14 @@ export const EXAMPLE_CONFIG = `# pipeline-doctor.yml — example
 failOn: error            # error | warning
 # Silenced findings. Every entry MUST carry a "reason":
 # a silence without justification is a hole nobody reviews.
+# For deps/vulnerability, add "id: GHSA-…" to waive one advisory
+# instead of every advisory in the lockfile.
 ignore:
   - rule: workflow/unpinned-action
     path: .github/workflows/release.yml
     reason: "internal action, pinned by its own tag"
-# Toggle check families on or off. All are on by default.
+# Toggle check families on or off. All are on by default. A family
+# disabled here is reported as skipped, never silently dropped.
 checks:
   workflow: true
   secrets: true
@@ -405,12 +485,16 @@ deploy:
     frontendMb: 75
     backendMb: 250
     genericMb: 300
-  # End-to-end probe (DEP-12). Defaults describe a plain DRF-style
-  # CRUD API with no login: POST /tasks/, GET /tasks/{id}/,
-  # DELETE /tasks/{id}/. Uncomment the login step for an API with
-  # auth — its credentials come from PIPELINE_DOCTOR_APP_USER and
-  # PIPELINE_DOCTOR_APP_PASSWORD, never from this file.
-  # probe:
+  # End-to-end probe (DEP-12). It is the only check that WRITES
+  # application data, so it is opt-in: enabled stays false until a
+  # human turns it on (or passes --allow-writes on the command line).
+  # Defaults describe a plain DRF-style CRUD API with no login:
+  # POST /tasks/, GET /tasks/{id}/, DELETE /tasks/{id}/. Uncomment
+  # the login step for an API with auth — its credentials come from
+  # PIPELINE_DOCTOR_APP_USER and PIPELINE_DOCTOR_APP_PASSWORD, never
+  # from this file.
+  probe:
+    enabled: false
   #   login:
   #     path: /api/auth/login/
   #     usernameField: username

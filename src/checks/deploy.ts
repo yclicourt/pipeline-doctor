@@ -86,6 +86,8 @@ export interface DeployCheckOptions {
   repoOnly: boolean;
   budgets: DeployBudgets;
   probe: ProbeConfig;
+  /** Permit the probe to write application data (`--allow-writes`). */
+  allowWrites?: boolean;
   env: DeployEnv;
   /** Injectable for tests — production passes the global fetch. */
   fetchFn?: typeof fetch;
@@ -100,6 +102,7 @@ interface DeployContext {
   repoOnly: boolean;
   budgets: DeployBudgets;
   probe: ProbeConfig;
+  allowWrites: boolean;
   env: DeployEnv;
   fetchFn: typeof fetch;
   pg: PgQuery | null;
@@ -640,7 +643,10 @@ async function checkHttpTls(ctx: DeployContext): Promise<void> {
     return;
   }
   const host = new URL(url).hostname;
-  const tlsResult = await ctx.tlsCheck(host, 443);
+  const urlObject = new URL(url);
+  const port =
+    urlObject.port !== "" ? Number(urlObject.port) : 443;
+  const tlsResult = await ctx.tlsCheck(host, port);
   if (!tlsResult.ok) {
     ctx.findings.push(
       errorFinding(
@@ -1137,7 +1143,38 @@ async function checkEndToEnd(ctx: DeployContext): Promise<void> {
     return;
   }
   const probe = ctx.probe;
+  // The probe is the only check that writes application data. It is
+  // opt-in twice over: the repo config must enable it, and the run
+  // must pass --allow-writes. Auditing a repo never writes by itself.
+  if (!probe.enabled) {
+    skip(
+      ctx,
+      RULE,
+      "probe is opt-in: set deploy.probe.enabled: true in pipeline-doctor.yml (it writes application data)",
+    );
+    return;
+  }
+  if (!ctx.allowWrites) {
+    skip(
+      ctx,
+      RULE,
+      "probe writes application data — pass --allow-writes to run it",
+    );
+    return;
+  }
   const base = stripTrailingSlash(ctx.env.appUrl);
+  if (probe.login !== undefined && !base.startsWith("https://")) {
+    ctx.findings.push(
+      warningFinding(
+        RULE,
+        base,
+        1,
+        "probe not run: the login step would send credentials over plain HTTP",
+        "serve the app over HTTPS before enabling the probe login",
+      ),
+    );
+    return;
+  }
   const fail = (detail: string, fix: string): void => {
     ctx.findings.push(errorFinding(RULE, base, 1, detail, fix));
   };
@@ -1242,7 +1279,8 @@ async function checkEndToEnd(ctx: DeployContext): Promise<void> {
     }
     createdId = id;
 
-    const readPath = probe.read.path.replace("{id}", String(id));
+    const encodedId = encodeURIComponent(String(id));
+    const readPath = probe.read.path.replaceAll("{id}", encodedId);
     let readRes: Response;
     try {
       readRes = await ctx.fetchFn(joinUrl(base, readPath), {
@@ -1268,7 +1306,10 @@ async function checkEndToEnd(ctx: DeployContext): Promise<void> {
     // create, it gets deleted. A failed delete is a warning, not an
     // error — the probe itself already reported its verdict.
     if (createdId !== undefined) {
-      const deletePath = probe.delete.path.replace("{id}", String(createdId));
+      const deletePath = probe.delete.path.replaceAll(
+        "{id}",
+        encodeURIComponent(String(createdId)),
+      );
       try {
         const deleteRes = await ctx.fetchFn(joinUrl(base, deletePath), {
           method: "DELETE",
@@ -1336,6 +1377,7 @@ export async function checkDeploy(
     repoOnly: options.repoOnly,
     budgets: options.budgets,
     probe: options.probe,
+    allowWrites: options.allowWrites === true,
     env: options.env,
     fetchFn,
     pg,

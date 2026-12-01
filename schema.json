@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/yclicourt/pipeline-doctor/main/schema.json",
+  "title": "pipeline-doctor.yml",
+  "description": "Configuration for pipeline-doctor. Every ignore entry must carry a reason.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional editor hint pointing at this schema."
+    },
+    "failOn": {
+      "type": "string",
+      "enum": ["error", "warning"],
+      "default": "error",
+      "description": "Lowest severity that makes the run exit 1."
+    },
+    "ignore": {
+      "type": "array",
+      "description": "Findings to silence. A security-family ignore (secrets/*, deps/*) also produces a config/ignored-security-rule warning that the config cannot suppress.",
+      "items": { "$ref": "#/$defs/ignoreEntry" },
+      "default": []
+    },
+    "checks": {
+      "type": "object",
+      "description": "Per-family toggles. A disabled family is reported as a skipped check, never silently dropped.",
+      "additionalProperties": false,
+      "properties": {
+        "workflow": { "type": "boolean", "default": true },
+        "secrets": { "type": "boolean", "default": true },
+        "deps": { "type": "boolean", "default": true },
+        "hygiene": { "type": "boolean", "default": true },
+        "ci": { "type": "boolean", "default": true },
+        "deploy": { "type": "boolean", "default": true }
+      }
+    },
+    "deploy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repoOnly": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run deploy checks without cluster access; cluster-dependent checks are reported as skipped."
+        },
+        "budgets": { "$ref": "#/$defs/budgets" },
+        "probe": { "$ref": "#/$defs/probe" }
+      }
+    }
+  },
+  "$defs": {
+    "ignoreEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rule", "path", "reason"],
+      "properties": {
+        "rule": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Exact rule id, e.g. workflow/unpinned-action."
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Exact repo-relative path of the finding."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why this finding is safe to silence. Required."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional advisory id (GHSA-…, CVE-…) to narrow a deps/vulnerability ignore to one advisory."
+        }
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Maximum image size in MB (DEP-02).",
+      "properties": {
+        "frontendMb": { "type": "number", "exclusiveMinimum": 0, "default": 75 },
+        "backendMb": { "type": "number", "exclusiveMinimum": 0, "default": 250 },
+        "genericMb": { "type": "number", "exclusiveMinimum": 0, "default": 300 }
+      }
+    },
+    "probe": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "End-to-end probe (DEP-12). It writes application data, so it needs enabled: true here AND --allow-writes on the command line.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "login": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "usernameField", "passwordField", "tokenField"],
+          "properties": {
+            "path": { "type": "string", "minLength": 1 },
+            "usernameField": { "type": "string", "minLength": 1 },
+            "passwordField": { "type": "string", "minLength": 1 },
+            "tokenField": { "type": "string", "minLength": 1 },
+            "tokenScheme": { "type": "string", "default": "Bearer" }
+          }
+        },
+        "create": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "path": { "type": "string", "default": "/tasks/" },
+            "body": { "type": "object" },
+            "idField": { "type": "string", "default": "id" }
+          }
+        },
+        "read": { "$ref": "#/$defs/probeStep" },
+        "delete": { "$ref": "#/$defs/probeStep" }
+      }
+    },
+    "probeStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string", "default": "/tasks/{id}/" }
+      }
+    }
+  }
+}

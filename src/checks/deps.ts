@@ -1,6 +1,8 @@
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
+import { readTextFile, describeReadFailure } from "../files.js";
+import { MAX_RESPONSE_BYTES } from "../http.js";
 import type { Finding, Severity } from "../types.js";
 
 /**
@@ -106,6 +108,35 @@ function defaultOnRetry(notice: RetryNotice): void {
 /** HTTP statuses worth retrying: rate-limited or a server-side blip. */
 function isRetryableStatus(status: number): boolean {
   return status === 429 || (status >= 500 && status < 600);
+}
+
+/**
+ * Reads a JSON response with a byte cap. Real `fetch` responses have a
+ * streaming body, so a hostile or broken OSV endpoint cannot make the
+ * runner buffer gigabytes. Test stubs only provide `json()` — they are
+ * trusted, so the cap is skipped for them.
+ */
+async function readJsonCapped(response: Response): Promise<unknown> {
+  if (response.body === undefined || response.body === null) {
+    return (await response.json()) as unknown;
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value === undefined) continue;
+    total += value.byteLength;
+    if (total > MAX_RESPONSE_BYTES) {
+      await reader.cancel().catch(() => {});
+      throw new Error(
+        `response body exceeds ${Math.round(MAX_RESPONSE_BYTES / (1024 * 1024))} MB — refusing to buffer it`,
+      );
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
 }
 
 /**
@@ -371,7 +402,9 @@ export function parsePnpmKey(key: string): { name: string; version: string } | n
 export function parsePnpmLock(content: string, filename: string): LockedDep[] {
   let data: unknown;
   try {
-    data = parseYaml(content) as unknown;
+    data = parseYaml(content, {
+      maxAliasCount: 100,
+    }) as unknown;
   } catch (error) {
     throw new Error(
       `failed to parse ${filename}: ${error instanceof Error ? error.message : String(error)}`,
@@ -576,7 +609,7 @@ async function fetchVulnDetail(
   }
   let data: unknown;
   try {
-    data = (await response.json()) as unknown;
+    data = await readJsonCapped(response);
   } catch (error) {
     throw new Error(
       `OSV API returned an unreadable response: ${error instanceof Error ? error.message : String(error)}`,
@@ -633,7 +666,7 @@ export async function queryOsv(
     }
     let data: unknown;
     try {
-      data = (await response.json()) as unknown;
+      data = await readJsonCapped(response);
     } catch (error) {
       throw new Error(
         `OSV API returned an unreadable response: ${error instanceof Error ? error.message : String(error)}`,
@@ -716,8 +749,13 @@ export async function checkDeps(
     const path = join(targetDir, lockfile.name);
     if (!existsSync(path)) continue;
     lockfileFound = true;
-    const content = readFileSync(path, "utf8");
-    allDeps.push(...lockfile.parse(content, lockfile.name));
+    const read = readTextFile(path);
+    if (!read.ok) {
+      throw new Error(
+        `cannot read ${lockfile.name}: ${describeReadFailure(read)}`,
+      );
+    }
+    allDeps.push(...lockfile.parse(read.text, lockfile.name));
   }
 
   if (!lockfileFound) {
@@ -774,6 +812,7 @@ export async function checkDeps(
         severity: severityOfLabel(label),
         file: dep.file,
         line: dep.line,
+        vulnId: id,
         detail: `${idText} (${label}${score !== null ? `, CVSS ${score}` : ""}) — ${dep.name}@${dep.version} is affected`,
         fix:
           fixed !== null

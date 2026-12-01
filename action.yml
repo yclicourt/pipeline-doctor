@@ -1,0 +1,35 @@
+name: pipeline-doctor
+description: Audit a repository's CI pipeline for security and hygiene problems.
+author: Yoan Carlos Licourt Acosta
+branding:
+  icon: shield
+  color: purple
+
+inputs:
+  path:
+    description: Repository path to audit, relative to the workspace.
+    required: false
+    default: "."
+  version:
+    description: pipeline-doctor version to run. Pin this in production.
+    required: false
+    default: "0.3.0"
+  args:
+    description: Extra command-line arguments (for example "--only secrets").
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Run pipeline-doctor
+      shell: bash
+      env:
+        PIPELINE_DOCTOR_VERSION: ${{ inputs.version }}
+        PIPELINE_DOCTOR_PATH: ${{ inputs.path }}
+        PIPELINE_DOCTOR_ARGS: ${{ inputs.args }}
+      run: |
+        # Deliberately no `eval`: $PIPELINE_DOCTOR_ARGS is split on
+        # whitespace and passed as separate argv entries.
+        npx --yes "pipeline-doctor@${PIPELINE_DOCTOR_VERSION}" \
+          check "${PIPELINE_DOCTOR_PATH}" ${PIPELINE_DOCTOR_ARGS}

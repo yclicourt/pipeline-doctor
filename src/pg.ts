@@ -1,4 +1,3 @@
-import { Client } from "pg";
 import type { DeployEnv } from "./env.js";
 
 /**
@@ -30,6 +29,9 @@ export async function connectPostgres(
   env: DeployEnv,
 ): Promise<PgConnection | null> {
   if (env.databaseUrl === undefined) return null;
+  // Loaded lazily: `pg` is only needed when a database is configured,
+  // so the CLI does not pay for it on every audit.
+  const { Client } = await import("pg");
   const client = new Client({
     connectionString: env.databaseUrl,
     connectionTimeoutMillis: 10_000,

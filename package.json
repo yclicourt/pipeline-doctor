@@ -1,33 +1,67 @@
 {
+  "name": "pipeline-doctor",
+  "version": "0.3.0",
+  "description": "One command that tells you if your pipeline is safe before it costs you the repo.",
+  "keywords": [
+    "ci",
+    "cd",
+    "security",
+    "github-actions",
+    "gitlab-ci",
+    "secrets",
+    "supply-chain",
+    "osv",
+    "sarif",
+    "devsecops"
+  ],
   "author": "Yoan Carlos Licourt Acosta",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yclicourt/pipeline-doctor.git"
+  },
+  "homepage": "https://github.com/yclicourt/pipeline-doctor#readme",
+  "bugs": {
+    "url": "https://github.com/yclicourt/pipeline-doctor/issues"
+  },
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "bin": {
     "pipeline-doctor": "dist/cli.js"
   },
+  "files": [
+    "dist",
+    "schema.json",
+    "docs",
+    "CHANGELOG.md",
+    "SECURITY.md"
+  ],
+  "engines": {
+    "node": ">=20.10.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
   "dependencies": {
     "pg": "^8.23.1",
+    "undici": "^7.30.2",
     "yaml": "^2.8.0"
   },
-  "description": "One command that tells you if your pipeline is safe before it costs you the repo.",
   "devDependencies": {
     "@types/node": "^26.6.6",
     "@types/pg": "^8.23.1",
     "typescript": "^5.9.3",
     "vitest": "^4.1.12"
-  },
-  "engines": {
-    "node": ">=20"
-  },
-  "files": [
-    "dist"
-  ],
-  "license": "MIT",
-  "main": "dist/cli.js",
-  "name": "pipeline-doctor",
-  "scripts": {
-    "build": "tsc",
-    "test": "vitest run",
-    "typecheck": "tsc --noEmit"
-  },
-  "type": "module",
-  "version": "0.2.1"
+  }
 }

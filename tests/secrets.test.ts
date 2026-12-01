@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
@@ -254,5 +255,89 @@ describe("collectSecretFiles", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("scans a tracked .env even when .gitignore matches it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pd-secrets-git-"));
+    try {
+      execFileSync("git", ["init", "--quiet"], { cwd: dir });
+      writeFileSync(join(dir, ".gitignore"), ".env*\n");
+      writeFileSync(join(dir, ".env"), `GITHUB_TOKEN=${GHP_TOKEN}\n`);
+      // A committed file stays tracked regardless of .gitignore.
+      execFileSync("git", ["add", "-f", ".env"], { cwd: dir });
+      // An ignored, untracked file is NOT in the git index and must
+      // stay out of the scan — the point is tracked-vs-untracked, not
+      // "scan every file a .gitignore hides".
+      writeFileSync(join(dir, ".env.local"), `GITHUB_TOKEN=${GHP_TOKEN}\n`);
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(join(dir, "src", "index.ts"), "export const x = 1;\n");
+
+      const found = collectSecretFiles(dir).map((f) =>
+        toPosix(relative(dir, f)),
+      );
+      expect(found).toContain(".env");
+      expect(found).toContain(".gitignore");
+      expect(found).toContain("src/index.ts");
+      expect(found).not.toContain(".env.local");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("new vendor token rules", () => {
+  it("flags a GitLab personal access token", () => {
+    const token = `glpat-${"a".repeat(20)}`;
+    const found = findingsFor(`token = "${token}"\n`, "secrets/gitlab-token");
+    expect(found).toHaveLength(1);
+    expect(found[0].severity).toBe("error");
+    expect(found[0].detail).not.toContain(token);
+    expect(found[0].fix).toContain("revoke");
+  });
+
+  it("flags an npm access token", () => {
+    const token = `npm_${"b".repeat(36)}`;
+    const found = findingsFor(
+      `//registry.npmjs.org/:_authToken=${token}\n`,
+      "secrets/npm-token",
+    );
+    expect(found).toHaveLength(1);
+    expect(found[0].severity).toBe("error");
+    expect(found[0].detail).not.toContain(token);
+  });
+
+  it("flags a PyPI API token", () => {
+    const token = `pypi-AgEIcHlwaS5vcmc${"c".repeat(50)}`;
+    const found = findingsFor(
+      `password = ${token}\n`,
+      "secrets/pypi-token",
+    );
+    expect(found).toHaveLength(1);
+    expect(found[0].severity).toBe("error");
+    expect(found[0].detail).not.toContain(token);
+  });
+
+  it("flags an AWS secret access key, not just the key id", () => {
+    const secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    const found = findingsFor(
+      `aws_secret_access_key = "${secret}"\n`,
+      "secrets/aws-secret-key",
+    );
+    expect(found).toHaveLength(1);
+    expect(found[0].severity).toBe("error");
+    expect(found[0].detail).not.toContain(secret);
+    expect(found[0].detail).toContain("wJal...EKEY");
+  });
+
+  it("flags a committed JWT as a warning", () => {
+    const jwt = `eyJ${"a".repeat(12)}.${"b".repeat(12)}.${"c".repeat(12)}`;
+    const found = findingsFor(`const token = "${jwt}";\n`, "secrets/jwt");
+    expect(found).toHaveLength(1);
+    expect(found[0].severity).toBe("warning");
+    expect(found[0].detail).not.toContain(jwt);
+  });
+
+  it("passes a short eyJ fragment", () => {
+    expect(findingsFor(`eyJhbGciOi\n`, "secrets/jwt")).toHaveLength(0);
   });
 });

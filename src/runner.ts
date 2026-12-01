@@ -1,10 +1,4 @@
-import {
-  existsSync,
-  readdirSync,
-  readFileSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve, relative, sep } from "node:path";
 import {
   loadConfig,
@@ -13,11 +7,7 @@ import {
   type PipelineDoctorConfig,
 } from "./config.js";
 import { checkWorkflowModel } from "./checks/workflow.js";
-import {
-  checkSecrets,
-  collectSecretFiles,
-  MAX_SECRET_FILE_BYTES,
-} from "./checks/secrets.js";
+import { checkSecrets, collectSecretFiles } from "./checks/secrets.js";
 import { checkHygieneModel } from "./checks/hygiene.js";
 import { checkDeps } from "./checks/deps.js";
 import { checkCi } from "./checks/ci.js";
@@ -31,6 +21,14 @@ import {
 } from "./ci/detect.js";
 import type { CiPipeline } from "./ci/model.js";
 import { readDeployEnv } from "./env.js";
+import { readTextFile, describeReadFailure } from "./files.js";
+import {
+  baselineFingerprints,
+  loadBaseline,
+  splitByBaseline,
+  writeBaseline,
+} from "./baseline.js";
+import { applyMechanicalFixes } from "./fix.js";
 import type {
   CheckFamily,
   Finding,
@@ -40,13 +38,19 @@ import type {
 } from "./types.js";
 
 /**
- * Runner (spec §3, §8 days 5–6; 0.2.0 adds the ci and deploy families).
+ * Runner (spec §3, §8 days 5–6; 0.2.0 adds the ci and deploy families;
+ * 0.3.0 adds the config trust model, baselines and mechanical fixes).
  *
- * All four v1 families are implemented, plus the 0.2.0 scaffolding:
- * `checkCi` and `checkDeploy` are wired in and return their findings
- * and skipped checks. `runCheck` is async because the deps family
- * calls the OSV API over the network; an OSV failure throws and the
- * CLI turns it into exit 2 — never a silent pass.
+ * All six families are implemented. `runCheck` is async because the
+ * deps and ci/deploy families call the network; a failure throws and
+ * the CLI turns it into exit 2 — never a silent pass.
+ *
+ * The audited repository is untrusted input. A config file in it can
+ * disable a family, but the runner reports that family as skipped with
+ * the reason, so disabling the secrets check cannot make the audit
+ * quietly clean. The same applies to an `ignore` entry that silences a
+ * security family: it produces a `config/ignored-security-rule`
+ * warning that the config itself cannot silence.
  */
 
 export interface RunOptions {
@@ -66,6 +70,20 @@ export interface RunOptions {
   repoOnly?: boolean;
   /** Injectable for tests — production passes the global fetch. */
   fetchFn?: typeof fetch;
+  /** Explicit config file (`--config`). */
+  configPath?: string;
+  /** Ignore any config file (`--no-config`). */
+  noConfig?: boolean;
+  /** CLI override of the config's failOn. */
+  failOn?: "error" | "warning";
+  /** Baseline file of known findings (`--baseline`). */
+  baseline?: string;
+  /** Write the current findings to this file (`--write-baseline`). */
+  writeBaseline?: string;
+  /** Apply the mechanical fixes (`--fix`). */
+  fix?: boolean;
+  /** Permit the end-to-end probe to write application data. */
+  allowWrites?: boolean;
 }
 
 export interface RunResult {
@@ -91,6 +109,52 @@ function toPosixRelative(targetDir: string, absolutePath: string): string {
   return relative(targetDir, absolutePath).split(sep).join("/");
 }
 
+/** A finding is silenced by a rule+path entry, narrowed by id when set. */
+function isIgnoredBy(
+  finding: Finding,
+  ignore: PipelineDoctorConfig["ignore"],
+): PipelineDoctorConfig["ignore"][number] | undefined {
+  return ignore.find((entry) => {
+    if (entry.rule !== finding.rule || entry.path !== finding.file) {
+      return false;
+    }
+    if (entry.id !== undefined && entry.id !== finding.vulnId) return false;
+    return true;
+  });
+}
+
+/** Warnings that a config silenced a security family or rule. */
+function securityConfigWarnings(
+  config: PipelineDoctorConfig,
+): Finding[] {
+  const warnings: Finding[] = [];
+  const seen = new Set<string>();
+  for (const entry of config.ignore) {
+    if (!entry.rule.startsWith("secrets/") && !entry.rule.startsWith("deps/")) {
+      continue;
+    }
+    const key = `${entry.rule}\0${entry.path}\0${entry.id ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const narrowing =
+      entry.id !== undefined
+        ? `the advisory ${entry.id}`
+        : `every ${entry.rule} finding`;
+    warnings.push({
+      rule: "config/ignored-security-rule",
+      severity: "warning",
+      file: CONFIG_FILENAME,
+      line: 1,
+      detail: `ignore silences ${narrowing} in ${entry.path} — disable or narrow it if the reason is stale`,
+      fix:
+        entry.id === undefined && entry.rule === "deps/vulnerability"
+          ? "add id: GHSA-… so only that advisory is waived"
+          : "review this ignore periodically and remove it when it no longer applies",
+    });
+  }
+  return warnings;
+}
+
 export async function runCheck(options: RunOptions): Promise<RunResult> {
   const started = Date.now();
   const targetDir = resolve(options.targetDir);
@@ -98,8 +162,17 @@ export async function runCheck(options: RunOptions): Promise<RunResult> {
     throw new Error(`target directory does not exist: ${targetDir}`);
   }
 
-  const config: PipelineDoctorConfig = loadConfig(targetDir);
+  const config: PipelineDoctorConfig = loadConfig(targetDir, {
+    configPath: options.configPath,
+    noConfig: options.noConfig,
+  });
   const notes: string[] = [];
+
+  // Fail before any network call if the baseline is unreadable.
+  const knownFingerprints =
+    options.baseline !== undefined
+      ? baselineFingerprints(loadBaseline(options.baseline))
+      : null;
 
   const requested: CheckFamily[] = options.only
     ? [options.only]
@@ -112,13 +185,41 @@ export async function runCheck(options: RunOptions): Promise<RunResult> {
         "deploy",
       ] as CheckFamily[]);
 
-  // An explicit --only wins over the config toggle for that family.
-  const families = requested.filter(
-    (family) => options.only !== undefined || config.checks[family],
-  );
-
   const findings: Finding[] = [];
   const skipped: SkippedCheck[] = [];
+  /**
+   * Config findings are produced after ignore matching, so the config
+   * itself can never silence them.
+   */
+  const configFindings: Finding[] = [];
+
+  // An explicit --only wins over the config toggle for that family.
+  // Otherwise a disabled family is a skipped check: never silent. A
+  // disabled security family is also an error: a repo config must not
+  // be able to switch off the checks that would catch a leaked token
+  // or a vulnerable dependency just by being audited.
+  const families: CheckFamily[] = [];
+  for (const family of requested) {
+    if (options.only !== undefined || config.checks[family]) {
+      families.push(family);
+      continue;
+    }
+    skipped.push({
+      rule: `family/${family}`,
+      reason: `disabled by ${CONFIG_FILENAME} (checks.${family}: false) — run with --no-config to audit it anyway`,
+    });
+    if (family === "secrets" || family === "deps") {
+      configFindings.push({
+        rule: "config/disabled-security-family",
+        severity: "error",
+        file: CONFIG_FILENAME,
+        line: 1,
+        detail: `checks.${family}: false disables a security check — a repo-local config cannot turn the audit off`,
+        fix: `remove checks.${family}: false, or audit with --no-config`,
+      });
+    }
+  }
+
   let workflowCount = 0;
   let filesScanned = 0;
   let depsChecked = 0;
@@ -131,14 +232,14 @@ export async function runCheck(options: RunOptions): Promise<RunResult> {
     const detected = detectCiSources(targetDir);
     const sources = resolveCiSources(options.ci ?? "auto", detected);
     const pipelines: CiPipeline[] = [];
-    const readText = (absolutePath: string): string => {
-      try {
-        return readFileSync(absolutePath, "utf8");
-      } catch (error) {
+    const readText = (absolutePath: string, rel: string): string => {
+      const read = readTextFile(absolutePath);
+      if (!read.ok) {
         throw new Error(
-          `cannot read ${toPosixRelative(targetDir, absolutePath)}: ${error instanceof Error ? error.message : String(error)}`,
+          `cannot read ${rel}: ${describeReadFailure(read)}`,
         );
       }
+      return read.text;
     };
     const parsePipeline = (
       adapt: (content: string, file: string) => CiPipeline | null,
@@ -146,7 +247,7 @@ export async function runCheck(options: RunOptions): Promise<RunResult> {
       rel: string,
     ): void => {
       try {
-        const pipeline = adapt(readText(absolutePath), rel);
+        const pipeline = adapt(readText(absolutePath, rel), rel);
         if (pipeline !== null) pipelines.push(pipeline);
       } catch (error) {
         // An unparseable pipeline cannot be audited — fail loudly.
@@ -180,27 +281,19 @@ export async function runCheck(options: RunOptions): Promise<RunResult> {
 
   if (families.includes("secrets")) {
     for (const file of collectSecretFiles(targetDir)) {
-      let size: number;
-      try {
-        size = statSync(file).size;
-      } catch (error) {
-        throw new Error(
-          `cannot read ${toPosixRelative(targetDir, file)}: ${error instanceof Error ? error.message : String(error)}`,
-        );
+      const rel = toPosixRelative(targetDir, file);
+      const read = readTextFile(file);
+      if (!read.ok) {
+        // Oversized, binary and unreadable files are skipped, not
+        // audited blindly. A regular file that cannot be read is a
+        // loud error: the check cannot claim it scanned it.
+        if (read.reason === "unreadable") {
+          throw new Error(`cannot read ${rel}: ${describeReadFailure(read)}`);
+        }
+        continue;
       }
-      // Oversized and binary files are skipped, not audited blindly.
-      if (size > MAX_SECRET_FILE_BYTES) continue;
-      let content: string;
-      try {
-        content = readFileSync(file, "utf8");
-      } catch (error) {
-        throw new Error(
-          `cannot read ${toPosixRelative(targetDir, file)}: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-      if (content.includes("\0")) continue;
       filesScanned++;
-      findings.push(...checkSecrets(content, toPosixRelative(targetDir, file)));
+      findings.push(...checkSecrets(read.text, rel));
     }
   }
 
@@ -234,6 +327,7 @@ export async function runCheck(options: RunOptions): Promise<RunResult> {
       repoOnly,
       budgets: config.deploy.budgets,
       probe: config.deploy.probe,
+      allowWrites: options.allowWrites === true,
       env,
       fetchFn: options.fetchFn,
     });
@@ -241,14 +335,12 @@ export async function runCheck(options: RunOptions): Promise<RunResult> {
     skipped.push(...result.skipped);
   }
 
-  // Apply `ignore` entries: exact rule + exact (repo-relative) path match.
+  // Apply `ignore` entries: exact rule + exact (repo-relative) path
+  // match, narrowed to one advisory id when the entry sets `id`.
   const ignored: IgnoredFinding[] = [];
-  const active: Finding[] = [];
+  let active: Finding[] = [];
   for (const finding of findings) {
-    const entry = config.ignore.find(
-      (ignore) =>
-        ignore.rule === finding.rule && ignore.path === finding.file,
-    );
+    const entry = isIgnoredBy(finding, config.ignore);
     if (entry) {
       ignored.push({ ...finding, reason: entry.reason });
     } else {
@@ -256,11 +348,51 @@ export async function runCheck(options: RunOptions): Promise<RunResult> {
     }
   }
 
+  // Mechanical fixes run on what still applies. `--fix` never repairs
+  // an ignored finding, and a fixed finding leaves the active list.
+  let fixesApplied = 0;
+  if (options.fix === true) {
+    const outcome = applyMechanicalFixes(targetDir, active, notes);
+    fixesApplied = outcome.applied;
+    if (outcome.fixed.length > 0) {
+      const fixedSet = new Set(outcome.fixed);
+      active = active.filter((finding) => !fixedSet.has(finding));
+      notes.push(
+        `pipeline-doctor: --fix rewrote ${outcome.applied} finding(s) in ${outcome.files.join(", ")}`,
+      );
+    }
+  }
+
+  // Split against the baseline: known findings are listed but do not
+  // change the exit code. Only new findings do.
+  let baselined: Report["baselined"] = [];
+  if (knownFingerprints !== null) {
+    const split = splitByBaseline(active, knownFingerprints);
+    active = split.active;
+    baselined = split.baselined;
+  }
+
+  if (options.writeBaseline !== undefined) {
+    const count = writeBaseline(options.writeBaseline, [
+      ...active,
+      ...baselined,
+    ]);
+    notes.push(
+      `pipeline-doctor: wrote baseline with ${count} finding(s) to ${options.writeBaseline}`,
+    );
+  }
+
+  // Config warnings are appended last so the config cannot silence
+  // them: a hostile repo must not be able to hide its own silences.
+  const configWarnings = securityConfigWarnings(config);
+  active.push(...configWarnings, ...configFindings);
+
+  const failOn = options.failOn ?? config.failOn;
   const errors = active.filter((f) => f.severity === "error").length;
   const warnings = active.filter((f) => f.severity === "warning").length;
   let exitCode = 0;
   if (errors > 0) exitCode = 1;
-  else if (config.failOn === "warning" && warnings > 0) exitCode = 1;
+  else if (failOn === "warning" && warnings > 0) exitCode = 1;
 
   const report: Report = {
     target: targetDir,
@@ -269,9 +401,11 @@ export async function runCheck(options: RunOptions): Promise<RunResult> {
       filesScanned,
       depsChecked,
       durationMs: Date.now() - started,
+      fixesApplied,
     },
     findings: active,
     ignored,
+    baselined,
     skipped,
   };
 

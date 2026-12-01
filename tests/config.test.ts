@@ -25,6 +25,7 @@ describe("loadConfig", () => {
       repoOnly: false,
       budgets: { frontendMb: 75, backendMb: 250, genericMb: 300 },
       probe: {
+        enabled: false,
         create: {
           path: "/tasks/",
           body: {
@@ -193,5 +194,66 @@ checks:
       "deploy:\n  probe:\n    update:\n      path: /api/items/{id}/\n",
     );
     expect(() => loadConfig(dir)).toThrow(ConfigError);
+  });
+
+  it("keeps the probe disabled unless the config enables it", () => {
+    const dir = tempDir();
+    writeFileSync(
+      join(dir, "pipeline-doctor.yml"),
+      "deploy:\n  probe:\n    enabled: true\n",
+    );
+    expect(loadConfig(dir).deploy.probe.enabled).toBe(true);
+    expect(loadConfig(tempDir()).deploy.probe.enabled).toBe(false);
+  });
+
+  it("rejects a non-boolean probe.enabled", () => {
+    const dir = tempDir();
+    writeFileSync(
+      join(dir, "pipeline-doctor.yml"),
+      "deploy:\n  probe:\n    enabled: later\n",
+    );
+    expect(() => loadConfig(dir)).toThrow(ConfigError);
+  });
+
+  it("parses an ignore id and rejects an empty one", () => {
+    const dir = tempDir();
+    writeFileSync(
+      join(dir, "pipeline-doctor.yml"),
+      `ignore:
+  - rule: deps/vulnerability
+    path: package-lock.json
+    reason: "not shipped"
+    id: GHSA-fc5q-39xc-vjpf
+`,
+    );
+    const config = loadConfig(dir);
+    expect(config.ignore[0].id).toBe("GHSA-fc5q-39xc-vjpf");
+
+    writeFileSync(
+      join(dir, "pipeline-doctor.yml"),
+      `ignore:
+  - rule: deps/vulnerability
+    path: package-lock.json
+    reason: "not shipped"
+    id: ""
+`,
+    );
+    expect(() => loadConfig(dir)).toThrow(ConfigError);
+  });
+
+  it("honors --no-config and --config", () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, "pipeline-doctor.yml"), "failOn: warning\n");
+    expect(loadConfig(dir, { noConfig: true }).failOn).toBe("error");
+
+    const explicit = join(tempDir(), "custom.yml");
+    writeFileSync(explicit, "failOn: warning\n");
+    expect(loadConfig(dir, { configPath: explicit }).failOn).toBe("warning");
+  });
+
+  it("fails loudly when --config points at a missing file", () => {
+    expect(() =>
+      loadConfig(tempDir(), { configPath: "/does/not/exist.yml" }),
+    ).toThrow(ConfigError);
   });
 });

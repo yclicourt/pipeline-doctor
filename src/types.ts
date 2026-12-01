@@ -24,6 +24,13 @@ export interface Finding {
   line: number;
   detail: string;
   fix: string;
+  /**
+   * Advisory identifier for findings that can be silenced by id
+   * (`deps/vulnerability` carries the GHSA/CVE id). An `ignore` entry
+   * with an `id` only silences findings with that exact id, so one
+   * advisory can be waived without blinding the whole lockfile.
+   */
+  vulnId?: string;
 }
 
 export interface IgnoredFinding extends Finding {
@@ -31,11 +38,20 @@ export interface IgnoredFinding extends Finding {
 }
 
 /**
+ * A finding that exists in the repo's baseline file: it is known and
+ * accepted, so it does not change the exit code. It is still listed,
+ * because "new findings only" is a view, not an eraser.
+ */
+export interface BaselinedFinding extends Finding {
+  fingerprint: string;
+}
+
+/**
  * A check that did not run. It is neither a pass nor a failure: the
  * tool could not verify that rule (no cluster access in repo-only
- * mode, missing credentials, no deploy configured). Skipped checks
- * never change the exit code — but they are listed, because a silent
- * skip would be a lie by omission.
+ * mode, missing credentials, no deploy configured, a family disabled
+ * in the config). Skipped checks never change the exit code — but
+ * they are listed, because a silent skip would be a lie by omission.
  */
 export interface SkippedCheck {
   rule: string;
@@ -47,6 +63,8 @@ export interface ReportStats {
   filesScanned: number;
   depsChecked: number;
   durationMs: number;
+  /** Fixes applied by `--fix` (0 when the flag was not used). */
+  fixesApplied: number;
 }
 
 export interface Report {
@@ -54,5 +72,6 @@ export interface Report {
   stats: ReportStats;
   findings: Finding[];
   ignored: IgnoredFinding[];
+  baselined: BaselinedFinding[];
   skipped: SkippedCheck[];
 }
